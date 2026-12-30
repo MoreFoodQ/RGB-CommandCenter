@@ -21,3 +21,9 @@ RGB-WakeZones.ps1
 # Local README preview
 _readme-preview.html
 .claude/
+
+# Videos (phone footage, edited clips)
+*.mp4
+*.mov
+*.MOV
+media/

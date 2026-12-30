@@ -22,7 +22,7 @@
 
 <table>
   <tr>
-    <td align="center" width="33%"><img src="docs/screenshot-overview.png" alt="總覽"><br><sub><b>總覽</b>：一鍵情境、全部開關、每個裝置的狀態</sub></td>
+    <td align="center" width="33%"><img src="docs/screenshot-overview.png" alt="總覽"><br><sub><b>總覽</b>：一鍵情境、全部開關、每天定時、每個裝置的狀態</sub></td>
     <td align="center" width="33%"><img src="docs/screenshot-device.png" alt="主機板分頁"><br><sub><b>裝置分頁</b>：22 種模式、分燈區設色、速度與亮度</sub></td>
     <td align="center" width="33%"><img src="docs/screenshot-mouse.png" alt="滑鼠分頁"><br><sub><b>不支援的選項自動隱藏</b>：每個裝置只顯示它做得到的</sub></td>
   </tr>
@@ -36,6 +36,7 @@
 | ⚡ **一鍵情境** | **超誇張**（每個裝置挑最炫的模式、全速全亮）、**日常**（冰藍靜態、70% 亮度）、**全關閉**。 |
 | 🎛️ **每個裝置一個分頁** | 選模式（靜態、呼吸、閃爍、彩虹……）、顏色、速度、亮度；多燈區的裝置可以每區設不同顏色，也能開隨機色。 |
 | ⏻ **全部開關** | 一顆電源鍵關掉所有燈，再按一次恢復原本的設定。 |
+| ⏰ **每天定時** | 設定每天幾點自動關燈、幾點自動開燈，視窗不用開著也會執行。 |
 | 🚀 **不卡畫面** | 燈控在背景執行，所有裝置合併成一次 OpenRGB 呼叫，大約 2 秒生效。 |
 | ⌨️ **命令列** | 不開視窗也能執行，適合綁快捷鍵或工作排程器。 |
 
@@ -93,6 +94,16 @@ flowchart TD
 > [!IMPORTANT]
 > 使用前請先關掉 OpenRGB 主程式（包含系統匣圖示）。它開著時會和這個工具搶裝置控制權，可能把這裡的設定蓋掉。
 
+## 每天定時
+
+在總覽頁的「每天定時」打開開關、設定時間就好，改了會自動儲存。
+
+- 開燈時可以選「日常燈光」或「關燈前的設定」。
+- 由 Windows 工作排程器執行（工作名稱 `RGB-CommandCenter Schedule`），不需要系統管理員權限，視窗也不用開著。
+- 需要電腦開著而且已登入（鎖定畫面沒關係），不會把睡眠中的電腦叫醒。錯過的時間，開機登入後會補做，直接切到當下應該有的狀態。
+- 搬移資料夾後，請重新切換一次開關，讓排程記住新位置。
+- 不用了：把兩個開關都關掉，排程就會移除。刪除資料夾之前請先這樣做。
+
 ## 命令列
 
 ```powershell
@@ -103,13 +114,17 @@ flowchart TD
 .\RGB-CommandCenter.ps1 -Action Crazy    # 超誇張情境
 .\RGB-CommandCenter.ps1 -Action Apply    # 重新送出目前的設定
 .\RGB-CommandCenter.ps1 -Action Scan     # 重新偵測裝置
+
+# 每天定時：00:00 關燈、09:00 開燈；用 none 停用其中一個
+.\RGB-CommandCenter.ps1 -Action SetSchedule -OffTime 00:00 -OnTime 09:00
+.\RGB-CommandCenter.ps1 -Action SetSchedule -OffTime none -OnTime none
 ```
 
 ## 安全性
 
 - 偵測只是請 OpenRGB 列出裝置，和 OpenRGB 每次執行指令前做的偵測相同，不會寫入任何韌體。
 - 這個工具只切換燈效模式，不會主動要求裝置把設定寫進永久記憶。（少數裝置的硬體本身會自動保存最後的燈效，這是裝置自己的行為。）
-- 程式本身不會連網、不會下載任何東西（唯一例外：找不到 OpenRGB 時按「下載 OpenRGB」，會用瀏覽器打開官網），也不會修改登錄檔或系統設定；只會讀寫自己資料夾裡的設定與紀錄檔，以及系統暫存資料夾裡的一個暫存檔（用完即刪）。
+- 程式本身不會連網、不會下載任何東西（唯一例外：找不到 OpenRGB 時按「下載 OpenRGB」，會用瀏覽器打開官網），也不會修改登錄檔或系統設定（唯一例外：你啟用「每天定時」時，會建立一個 Windows 排程工作）；只會讀寫自己資料夾裡的設定與紀錄檔，以及系統暫存資料夾裡的一個暫存檔（用完即刪）。
 - 只會執行檔名為 `OpenRGB.exe` 的程式。
 
 > [!TIP]
@@ -120,7 +135,7 @@ flowchart TD
 | 檔案 | 用途 |
 | --- | --- |
 | `RGB-CommandCenter.ps1` | 主程式（視窗＋命令列） |
-| `RGB-CommandCenter.vbs` | 不跳黑色主控台視窗的啟動器 |
+| `RGB-CommandCenter.vbs` | 不跳黑色主控台視窗的啟動器，定時排程也用它 |
 | `Install-Shortcut.ps1` | 建立桌面捷徑 |
 | `docs/` | README 用的圖片 |
 | `RGB-devices.json` | 偵測結果快取（自動產生，不會進版本控制） |

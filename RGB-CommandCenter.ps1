@@ -3,8 +3,14 @@ param(
     # GUI = open the window. Other values run once without UI (handy for hotkeys or scheduled tasks):
     #   On / Off / Toggle = power all devices, Apply = re-send saved settings,
     #   Crazy / Daily = load that scene, Scan = detect devices again.
-    [ValidateSet('GUI', 'On', 'Off', 'Toggle', 'Apply', 'Crazy', 'Daily', 'Scan')]
-    [string]$Action = 'GUI'
+    #   Schedule = apply whatever the daily timer says should be active now (used by Task Scheduler),
+    #   SetSchedule = change the daily timer with -OffTime / -OnTime ('HH:mm', or 'none' to disable).
+    [ValidateSet('GUI', 'On', 'Off', 'Toggle', 'Apply', 'Crazy', 'Daily', 'Scan', 'Schedule', 'SetSchedule')]
+    [string]$Action = 'GUI',
+    [string]$OffTime = '',
+    [string]$OnTime = '',
+    [ValidateSet('', 'Daily', 'Last')]
+    [string]$OnMode = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -13,6 +19,7 @@ $StatePath   = Join-Path $ToolRoot 'RGB-switch-state.json'
 $DevicesPath = Join-Path $ToolRoot 'RGB-devices.json'
 $LogPath     = Join-Path $ToolRoot 'RGB-CommandCenter.log'
 $StepTimeoutSeconds = 45
+$TaskName    = 'RGB-CommandCenter Schedule'
 
 # ---------------------------------------------------------------- text tables
 
@@ -247,6 +254,96 @@ function Get-PlainMode {
     return $m
 }
 
+# ---------------------------------------------------------------- daily timer
+# One Windows scheduled task with up to two daily triggers. Both run "-Action Schedule", which works
+# out from the clock whether the lights should be on or off. So when the PC was off at the set time,
+# the catch-up run after boot still ends in the right state.
+
+function New-Schedule { [ordered]@{ OffEnabled = $false; OffTime = '00:00'; OnEnabled = $false; OnTime = '09:00'; OnMode = 'Daily' } }
+
+# Accepts 9, 9:5, 0930, 24:00 ... and returns HH:mm, or $null when it is not a time.
+function ConvertTo-TimeText {
+    param([string]$Text)
+    $t = $Text.Trim().Replace([string][char]0xFF1A, ':')
+    if ($t -match '^(\d{1,2})$' -or $t -match '^(\d{1,2}):(\d{1,2})$' -or $t -match '^(\d{1,2})(\d{2})$') {
+        $h = [int]$Matches[1]
+        $m = if ($Matches[2]) { [int]$Matches[2] } else { 0 }
+        if ($h -eq 24 -and $m -eq 0) { $h = 0 }
+        if ($h -le 23 -and $m -le 59) { return '{0:00}:{1:00}' -f $h, $m }
+    }
+    return $null
+}
+
+function ConvertTo-Schedule {
+    param($Raw)
+    $s = New-Schedule
+    if (-not $Raw) { return $s }
+    $s.OffEnabled = [bool]$Raw.OffEnabled
+    $s.OnEnabled = [bool]$Raw.OnEnabled
+    $off = ConvertTo-TimeText ([string]$Raw.OffTime); if ($off) { $s.OffTime = $off }
+    $on = ConvertTo-TimeText ([string]$Raw.OnTime); if ($on) { $s.OnTime = $on }
+    if ($Raw.OnMode -in 'Daily', 'Last') { $s.OnMode = [string]$Raw.OnMode }
+    return $s
+}
+
+# 'Off', 'On' or $null: the enabled event that happened most recently.
+function Get-DueEvent {
+    param($Schedule, [datetime]$Now)
+    $due = $null
+    $latest = [datetime]::MinValue
+    foreach ($name in 'Off', 'On') {
+        if (-not $Schedule[$name + 'Enabled']) { continue }
+        $at = $Now.Date + [timespan]$Schedule[$name + 'Time']
+        if ($at -gt $Now.AddSeconds(30)) { $at = $at.AddDays(-1) }   # tolerate a trigger firing slightly early
+        if ($at -gt $latest) { $latest = $at; $due = $name }
+    }
+    return $due
+}
+
+# Creates, updates or removes the scheduled task so it matches the settings. No admin rights needed.
+function Update-ScheduledTask {
+    $s = $script:State.Schedule
+    $service = New-Object -ComObject Schedule.Service
+    $service.Connect()
+    $folder = $service.GetFolder('\')
+    if (-not ($s.OffEnabled -or $s.OnEnabled)) {
+        $exists = @($folder.GetTasks(1) | Where-Object { $_.Name -eq $TaskName }).Count -gt 0
+        if ($exists) { $folder.DeleteTask($TaskName, 0) }
+        Write-Log 'SCHEDULE 已停用'
+        return
+    }
+    $def = $service.NewTask(0)
+    $def.RegistrationInfo.Description = 'RGB 光控中心：每天定時開關燈'
+    $def.Settings.StartWhenAvailable = $true
+    $def.Settings.DisallowStartIfOnBatteries = $false
+    $def.Settings.StopIfGoingOnBatteries = $false
+    $def.Settings.ExecutionTimeLimit = 'PT10M'
+    $def.Settings.MultipleInstances = 1   # queue
+    foreach ($name in 'Off', 'On') {
+        if (-not $s[$name + 'Enabled']) { continue }
+        $at = (Get-Date).Date + [timespan]$s[$name + 'Time']
+        if ($at -le (Get-Date)) { $at = $at.AddDays(1) }   # a start in the past would count as missed and run now
+        $trigger = $def.Triggers.Create(2)   # daily
+        $trigger.StartBoundary = $at.ToString('yyyy-MM-ddTHH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
+        $trigger.DaysInterval = 1
+    }
+    $action = $def.Actions.Create(0)
+    $action.Path = Join-Path $env:WINDIR 'System32\wscript.exe'
+    $action.Arguments = '"{0}" -Action Schedule' -f (Join-Path $ToolRoot 'RGB-CommandCenter.vbs')
+    $action.WorkingDirectory = $ToolRoot
+    [void]$folder.RegisterTaskDefinition($TaskName, $def, 6, $null, $null, 3)   # create or update, current user
+    Write-Log ('SCHEDULE ' + (Get-ScheduleSummary))
+}
+
+function Get-ScheduleSummary {
+    $s = $script:State.Schedule
+    $parts = @()
+    if ($s.OffEnabled) { $parts += '每天 {0} 關燈' -f $s.OffTime }
+    if ($s.OnEnabled) { $parts += '每天 {0} 開燈' -f $s.OnTime }
+    if ($parts) { return ($parts -join '，') }
+    return '未啟用'
+}
+
 # ---------------------------------------------------------------- state
 
 function New-DeviceState {
@@ -270,13 +367,15 @@ function ConvertTo-DeviceState {
 }
 
 function Get-SavedState {
-    $s = @{ Tab = 'All'; OpenRgbPath = ''; Raw = @{} }
+    $s = @{ Tab = 'All'; OpenRgbPath = ''; Raw = @{}; Schedule = (New-Schedule); Ok = $false }
     if (-not (Test-Path -LiteralPath $StatePath)) { return $s }
     try {
         $saved = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($saved.Tab) { $s.Tab = [string]$saved.Tab }
         if ($saved.OpenRgbPath) { $s.OpenRgbPath = [string]$saved.OpenRgbPath }
         if ($saved.Devices) { foreach ($p in $saved.Devices.PSObject.Properties) { $s.Raw[$p.Name] = $p.Value } }
+        $s.Schedule = ConvertTo-Schedule $saved.Schedule
+        $s.Ok = $true
     }
     catch { Write-Log ('讀取狀態檔失敗：' + $_.Exception.Message) }
     return $s
@@ -300,14 +399,18 @@ function Sync-DeviceStates {
 
 function Save-State {
     try {
-        $out = [ordered]@{ Version = 4; Tab = $script:State.Tab; OpenRgbPath = $script:State.OpenRgbPath; Devices = [ordered]@{}; Updated = (Get-Date -Format o) }
+        $out = [ordered]@{ Version = 4; Tab = $script:State.Tab; OpenRgbPath = $script:State.OpenRgbPath; Schedule = $script:State.Schedule; Devices = [ordered]@{}; Updated = (Get-Date -Format o) }
         # Keep settings of devices that are unplugged right now, so they come back later.
         foreach ($k in $script:State.Raw.Keys) { if ($k -match '\|') { $out.Devices[$k] = $script:State.Raw[$k] } }
         foreach ($k in $script:Catalog.Keys) {
             $d = $script:State.Devices[$k]
             $out.Devices[$k] = [ordered]@{ On = $d.On; Mode = $d.Mode; Colors = @($d.Colors); Speed = $d.Speed; Brightness = $d.Brightness; Random = $d.Random }
         }
-        $out | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $StatePath -Encoding UTF8
+        # Write to a side file first: the window and a scheduled run may read this file at any moment.
+        $temp = $StatePath + '.tmp'
+        $out | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $temp -Encoding UTF8
+        Move-Item -LiteralPath $temp -Destination $StatePath -Force
+        $script:StateStamp = (Get-Item -LiteralPath $StatePath).LastWriteTimeUtc
     }
     catch { Write-Log ('儲存狀態失敗：' + $_.Exception.Message) }
 }
@@ -519,8 +622,40 @@ function Wait-OpenRgb {
     if ($Process.ExitCode -ne 0) { throw "OpenRGB 回傳錯誤代碼 $($Process.ExitCode)。" }
 }
 
+if ($Action -eq 'SetSchedule') {
+    try {
+        $s = $script:State.Schedule
+        foreach ($pair in @(@('Off', $OffTime), @('On', $OnTime))) {
+            if (-not $pair[1]) { continue }
+            if ($pair[1] -eq 'none') { $s[$pair[0] + 'Enabled'] = $false; continue }
+            $time = ConvertTo-TimeText $pair[1]
+            if (-not $time) { throw "看不懂的時間：$($pair[1])（請用 HH:mm，例如 23:30）" }
+            $s[$pair[0] + 'Time'] = $time
+            $s[$pair[0] + 'Enabled'] = $true
+        }
+        if ($OnMode) { $s.OnMode = $OnMode }
+        if ($s.OffEnabled -and $s.OnEnabled -and $s.OffTime -eq $s.OnTime) { throw '開燈和關燈不能設在同一個時間。' }
+        [void](Import-DeviceCache)
+        Update-ScheduledTask
+        Save-State
+        Write-Host ('定時：' + (Get-ScheduleSummary))
+        exit 0
+    }
+    catch {
+        Write-Log ('ERROR ' + $_.Exception.Message)
+        Write-Host ('失敗：' + $_.Exception.Message)
+        exit 1
+    }
+}
+
 if ($Action -ne 'GUI') {
     try {
+        $due = ''
+        if ($Action -eq 'Schedule') {
+            $due = Get-DueEvent $script:State.Schedule (Get-Date)
+            if (-not $due) { Write-Log 'SCHEDULE 未啟用，略過'; exit 0 }
+            Write-Log ('SCHEDULE 執行定時：' + $(if ($due -eq 'Off') { '關燈' } else { '開燈' }))
+        }
         if (-not $script:OpenRgbPath) { throw '找不到 OpenRGB，請先安裝：https://openrgb.org' }
         if ($Action -eq 'Scan' -or -not (Import-DeviceCache)) {
             Write-Host '正在偵測裝置…'
@@ -537,8 +672,22 @@ if ($Action -ne 'GUI') {
                 'Toggle' { Set-AllPower (-not (Test-AnyOn)) }
                 'Crazy'  { Set-Scene 'Crazy' }
                 'Daily'  { Set-Scene 'Daily' }
+                'Schedule' {
+                    if ($due -eq 'Off') { Set-AllPower $false }
+                    elseif ($script:State.Schedule.OnMode -eq 'Last') { Set-AllPower $true }
+                    else { Set-Scene 'Daily' }
+                }
             }
-            Wait-OpenRgb (Start-OpenRgb (Get-SyncArguments @($script:Catalog.Keys)))
+            # Nobody is watching a scheduled run, so give a busy device a second and third chance.
+            $tries = if ($Action -eq 'Schedule') { 3 } else { 1 }
+            for ($try = 1; $try -le $tries; $try++) {
+                try { Wait-OpenRgb (Start-OpenRgb (Get-SyncArguments @($script:Catalog.Keys))); break }
+                catch {
+                    if ($try -eq $tries) { throw }
+                    Write-Log ('重試：' + $_.Exception.Message)
+                    Start-Sleep -Seconds 15
+                }
+            }
             $msg = if (Test-AnyOn) { '已套用燈效' } else { '已關燈' }
             Write-Log $msg
             Write-Host $msg
@@ -567,7 +716,7 @@ if (-not $createdNew) {
 $xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="RGB 光控中心" Width="520" Height="820"
+        Title="RGB 光控中心" Width="520" Height="960"
         WindowStartupLocation="CenterScreen" WindowStyle="None" AllowsTransparency="True"
         Background="Transparent" ResizeMode="CanMinimize"
         FontFamily="Microsoft JhengHei UI" UseLayoutRounding="True"
@@ -892,6 +1041,33 @@ $xaml = @'
       </Setter>
     </Style>
 
+    <Style x:Key="TimeBox" TargetType="TextBox">
+      <Setter Property="Width" Value="64"/>
+      <Setter Property="FontSize" Value="15"/>
+      <Setter Property="MaxLength" Value="5"/>
+      <Setter Property="Foreground" Value="{StaticResource TextMain}"/>
+      <Setter Property="CaretBrush" Value="{StaticResource TextMain}"/>
+      <Setter Property="SelectionBrush" Value="#3A5573"/>
+      <Setter Property="HorizontalContentAlignment" Value="Center"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="TextBox">
+            <Border x:Name="Bd" Background="#10161F" BorderBrush="#263243" BorderThickness="1" CornerRadius="8" Padding="4,5">
+              <ScrollViewer x:Name="PART_ContentHost" Focusable="False" HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Hidden"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Bd" Property="BorderBrush" Value="#4A5F78"/>
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="Bd" Property="BorderBrush" Value="#5EE6FF"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
     <Style TargetType="ScrollBar">
       <Setter Property="Width" Value="6"/>
       <Setter Property="MinWidth" Value="6"/>
@@ -1004,6 +1180,48 @@ $xaml = @'
 
           <Border Style="{StaticResource Card}">
             <StackPanel>
+              <Grid Margin="0,0,0,10">
+                <TextBlock Text="每天定時" Style="{StaticResource Label}"/>
+                <TextBlock x:Name="ScheduleNext" Style="{StaticResource Label}" HorizontalAlignment="Right"/>
+              </Grid>
+              <Grid Margin="0,0,0,8">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                  <ColumnDefinition Width="Auto"/>
+                  <ColumnDefinition Width="Auto"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="自動關燈" FontSize="14" Foreground="{StaticResource TextMain}" VerticalAlignment="Center"/>
+                <Button x:Name="OffMinus" Grid.Column="1" Style="{StaticResource Ghost}" Content="−" FontSize="15" ToolTip="提早 15 分鐘"/>
+                <TextBox x:Name="OffTime" Grid.Column="2" Style="{StaticResource TimeBox}" ToolTip="直接輸入時間，例如 23:30，按 Enter 確定"/>
+                <Button x:Name="OffPlus" Grid.Column="3" Style="{StaticResource Ghost}" Content="＋" FontSize="13" ToolTip="延後 15 分鐘"/>
+                <ToggleButton x:Name="OffSwitch" Grid.Column="4" Style="{StaticResource Switch}" Tag="#5EE6FF" VerticalAlignment="Center" Margin="12,0,0,0"/>
+              </Grid>
+              <Grid Margin="0,0,0,8">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                  <ColumnDefinition Width="Auto"/>
+                  <ColumnDefinition Width="Auto"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="自動開燈" FontSize="14" Foreground="{StaticResource TextMain}" VerticalAlignment="Center"/>
+                <Button x:Name="OnMinus" Grid.Column="1" Style="{StaticResource Ghost}" Content="−" FontSize="15" ToolTip="提早 15 分鐘"/>
+                <TextBox x:Name="OnTime" Grid.Column="2" Style="{StaticResource TimeBox}" ToolTip="直接輸入時間，例如 23:30，按 Enter 確定"/>
+                <Button x:Name="OnPlus" Grid.Column="3" Style="{StaticResource Ghost}" Content="＋" FontSize="13" ToolTip="延後 15 分鐘"/>
+                <ToggleButton x:Name="OnSwitch" Grid.Column="4" Style="{StaticResource Switch}" Tag="#5EE6FF" VerticalAlignment="Center" Margin="12,0,0,0"/>
+              </Grid>
+              <StackPanel Orientation="Horizontal" Margin="0,2,0,-6">
+                <TextBlock Text="開燈時用" Style="{StaticResource Label}" VerticalAlignment="Center" Margin="0,0,10,6"/>
+                <RadioButton x:Name="OnModeDaily" Style="{StaticResource Pill}" GroupName="OnMode" FontSize="12" Content="日常燈光" ToolTip="冰藍靜態，亮度 70%"/>
+                <RadioButton x:Name="OnModeLast" Style="{StaticResource Pill}" GroupName="OnMode" FontSize="12" Content="關燈前的設定" ToolTip="恢復各裝置關燈前的模式和顏色"/>
+              </StackPanel>
+            </StackPanel>
+          </Border>
+
+          <Border Style="{StaticResource Card}">
+            <StackPanel>
               <TextBlock Text="全部同色（所有裝置一起改成靜態單色）" Style="{StaticResource Label}" Margin="0,0,0,10"/>
               <UniformGrid x:Name="AllSwatchGrid" Columns="9" Rows="1"/>
             </StackPanel>
@@ -1101,12 +1319,16 @@ $ui = @{}
 foreach ($n in 'TitleBar', 'Subtitle', 'MinButton', 'CloseButton', 'TabBar', 'TabGrid',
                'SetupPage', 'SetupGlyph', 'SetupTitle', 'SetupText', 'SetupButtons', 'SetupPrimary', 'SetupSecondary',
                'OverviewPage', 'SceneGrid', 'PowerGlow', 'PowerButton', 'PowerTitle', 'PowerHint', 'DeviceRows', 'AllSwatchGrid',
+               'ScheduleNext', 'OffMinus', 'OffTime', 'OffPlus', 'OffSwitch', 'OnMinus', 'OnTime', 'OnPlus', 'OnSwitch', 'OnModeDaily', 'OnModeLast',
                'DevicePage', 'DevTitle', 'DevSub', 'DevSwitchText', 'DevSwitch', 'ModeWrap', 'ModeDesc',
                'ColorCard', 'RandomToggle', 'ZoneWrap', 'DevSwatchGrid', 'RandomNote',
                'SpeedCard', 'SpeedText', 'SpeedSlider', 'BrightCard', 'BrightText', 'BrightSlider', 'DevNote',
                'StatusDot', 'StatusText', 'ScanButton', 'LogButton') {
     $ui[$n] = $window.FindName($n)
 }
+
+# Fit smaller screens; the pages scroll.
+$window.Height = [Math]::Min($window.Height, [System.Windows.SystemParameters]::WorkArea.Height)
 
 function Set-WindowIcon {
     try {
@@ -1558,6 +1780,7 @@ function Initialize-DeviceUi {
     $ui.SetupPage.Visibility = 'Collapsed'
     $ui.TabBar.Visibility = 'Visible'
     $ui.ScanButton.IsEnabled = $true
+    Update-ScheduleUi
     Show-Tab $script:State.Tab
 }
 
@@ -1593,6 +1816,130 @@ function Update-Overview {
         Update-DevicePage
     }
 }
+
+# ---------------------------------------------------------------- daily timer card
+
+function Update-ScheduleUi {
+    $s = $script:State.Schedule
+    $script:SyncingUi = $true
+    foreach ($name in 'Off', 'On') {
+        $enabled = $s[$name + 'Enabled']
+        if (-not $ui[$name + 'Time'].IsKeyboardFocused) { $ui[$name + 'Time'].Text = $s[$name + 'Time'] }
+        $ui[$name + 'Switch'].IsChecked = $enabled
+        foreach ($part in 'Minus', 'Time', 'Plus') { $ui[$name + $part].Opacity = if ($enabled) { 1 } else { 0.5 } }
+    }
+    $ui.OnModeDaily.IsChecked = ($s.OnMode -eq 'Daily')
+    $ui.OnModeLast.IsChecked = ($s.OnMode -eq 'Last')
+    $script:SyncingUi = $false
+
+    $now = Get-Date
+    $next = foreach ($name in 'Off', 'On') {
+        if (-not $s[$name + 'Enabled']) { continue }
+        $at = $now.Date + [timespan]$s[$name + 'Time']
+        if ($at -le $now) { $at = $at.AddDays(1) }
+        [pscustomobject]@{ At = $at; Text = $(if ($name -eq 'Off') { '關燈' } else { '開燈' }) }
+    }
+    $next = $next | Sort-Object At | Select-Object -First 1
+    $ui.ScheduleNext.Text = if ($next) { '下次：{0} {1:HH:mm} {2}' -f $(if ($next.At.Date -eq $now.Date) { '今天' } else { '明天' }), $next.At, $next.Text } else { '未啟用' }
+}
+
+# Refuses a change that would put both events at the same time.
+function Set-ScheduleValue {
+    param([string]$Field, $Value)
+    $s = $script:State.Schedule
+    $old = $s[$Field]
+    $s[$Field] = $Value
+    if ($s.OffEnabled -and $s.OnEnabled -and $s.OffTime -eq $s.OnTime) {
+        $s[$Field] = $old
+        Update-ScheduleUi
+        Set-Status 'warn' '開燈和關燈不能設在同一個時間'
+        return
+    }
+    Update-ScheduleUi
+    $script:ScheduleDirty = $true
+    $script:ScheduleTimer.Stop(); $script:ScheduleTimer.Start()
+}
+
+function Save-ScheduleNow {
+    $script:ScheduleTimer.Stop()
+    if (-not $script:ScheduleDirty) { return }
+    $script:ScheduleDirty = $false
+    Save-State
+    try { Update-ScheduledTask; Set-Status 'idle' ('定時：' + (Get-ScheduleSummary)) }
+    catch {
+        Write-Log ('ERROR 定時設定失敗：' + $_.Exception.Message)
+        Set-Status 'error' ('定時設定失敗：' + $_.Exception.Message)
+    }
+}
+
+# Waits for a pause in clicking before touching Task Scheduler.
+$script:ScheduleDirty = $false
+$script:ScheduleTimer = New-Object System.Windows.Threading.DispatcherTimer
+$script:ScheduleTimer.Interval = [TimeSpan]::FromMilliseconds(600)
+$script:ScheduleTimer.Add_Tick({ Save-ScheduleNow })
+
+function Save-TimeBox {
+    param([string]$Name)
+    $time = ConvertTo-TimeText $ui[$Name + 'Time'].Text
+    if (-not $time) {
+        $ui[$Name + 'Time'].Text = $script:State.Schedule[$Name + 'Time']
+        Set-Status 'warn' '時間請輸入 00:00 到 23:59，例如 23:30'
+    }
+    elseif ($time -ne $script:State.Schedule[$Name + 'Time']) { Set-ScheduleValue ($Name + 'Time') $time }
+    else { $ui[$Name + 'Time'].Text = $time }
+}
+
+foreach ($name in 'Off', 'On') {
+    foreach ($part in 'Minus', 'Plus', 'Switch', 'Time') { $ui[$name + $part].Uid = $name }
+    $ui[$name + 'Switch'].Tag = ConvertTo-Brush '5EE6FF'
+    $ui[$name + 'Switch'].Add_Click({ param($sender) Set-ScheduleValue ($sender.Uid + 'Enabled') ([bool]$sender.IsChecked) })
+    $shift = {
+        param($sender)
+        $minutes = if ($sender.Name -like '*Minus') { -15 } else { 15 }
+        $field = $sender.Uid + 'Time'
+        Set-ScheduleValue $field (([datetime]::Today + [timespan]$script:State.Schedule[$field]).AddMinutes($minutes).ToString('HH:mm', [Globalization.CultureInfo]::InvariantCulture))
+    }
+    $ui[$name + 'Minus'].Add_Click($shift)
+    $ui[$name + 'Plus'].Add_Click($shift)
+    $ui[$name + 'Time'].Add_LostKeyboardFocus({ param($sender) Save-TimeBox $sender.Uid })
+    $ui[$name + 'Time'].Add_KeyDown({
+        param($sender, $e)
+        if ([string]$e.Key -eq 'Escape') { $sender.Text = $script:State.Schedule[$sender.Uid + 'Time'] }
+        elseif ([string]$e.Key -ne 'Return') { return }
+        $e.Handled = $true
+        [void]$window.Focus()   # leaving the box saves it
+    })
+}
+$ui.OnModeDaily.Add_Checked({ if (-not $script:SyncingUi) { Set-ScheduleValue 'OnMode' 'Daily' } })
+$ui.OnModeLast.Add_Checked({ if (-not $script:SyncingUi) { Set-ScheduleValue 'OnMode' 'Last' } })
+$window.Add_PreviewMouseDown({
+    param($sender, $e)
+    foreach ($name in 'Off', 'On') {
+        $box = $ui[$name + 'Time']
+        if ($box.IsKeyboardFocused -and -not $box.IsMouseOver) { [void]$window.Focus() }
+    }
+})
+
+# Follow changes made outside this window, such as a scheduled run.
+$script:WatchTimer = New-Object System.Windows.Threading.DispatcherTimer
+$script:WatchTimer.Interval = [TimeSpan]::FromSeconds(2)
+$script:WatchTimer.Add_Tick({
+    if ($script:Busy -or $script:ScheduleDirty -or $script:Catalog.Count -eq 0) { return }
+    $file = Get-Item -LiteralPath $StatePath -ErrorAction SilentlyContinue
+    if ($file -and $file.LastWriteTimeUtc -ne $script:StateStamp) {
+        $new = Get-SavedState
+        $script:StateStamp = $file.LastWriteTimeUtc
+        if (-not $new.Ok) { return }
+        $script:State.Raw = $new.Raw
+        $script:State.Schedule = $new.Schedule
+        Sync-DeviceStates
+        Update-ScheduleUi
+        Update-Overview
+        Set-Status 'idle' ('已同步定時或其他程式的變更 · ' + (Get-Date -Format 'HH:mm:ss'))
+    }
+    elseif ((Get-Date).Second -lt 2) { Update-ScheduleUi }   # keeps "next" current
+})
+$script:WatchTimer.Start()
 
 # ---------------------------------------------------------------- device page
 
@@ -1830,6 +2177,7 @@ foreach ($s in $ui.SpeedSlider, $ui.BrightSlider) {
 $window.Add_KeyDown({
     param($sender, $e)
     $key = [string]$e.Key
+    if ($e.OriginalSource -is [System.Windows.Controls.TextBox]) { return }   # typing a time, not a shortcut
     if ($key -eq 'Escape') { $window.Close() }
     elseif ($script:Catalog.Count -eq 0 -or $ui.SetupPage.Visibility -eq 'Visible') { return }
     elseif ($key -eq 'Space' -and $script:State.Tab -eq 'All') {
@@ -1845,6 +2193,8 @@ $window.Add_KeyDown({
 
 $window.Add_Closing({
     param($sender, $e)
+    foreach ($name in 'Off', 'On') { if ($ui[$name + 'Time'].IsKeyboardFocused) { Save-TimeBox $name } }
+    Save-ScheduleNow
     if ($script:Busy) {
         $r = [System.Windows.MessageBox]::Show('燈光還在套用中，確定要關閉嗎？', 'RGB 光控中心', 'YesNo', 'Question')
         if ($r -ne 'Yes') { $e.Cancel = $true }
